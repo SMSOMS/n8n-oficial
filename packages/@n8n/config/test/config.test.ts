@@ -520,6 +520,10 @@ describe('GlobalConfig', () => {
 			samlMetadataUrl: '',
 			samlLoginEnabled: false,
 		},
+		agents: {
+			checkpointTtlSeconds: 345600,
+			modules: [],
+		},
 	} satisfies GlobalConfigShape;
 
 	it('should use all default values when no env variables are defined', () => {
