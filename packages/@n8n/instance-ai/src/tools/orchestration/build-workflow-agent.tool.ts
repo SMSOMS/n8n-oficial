@@ -26,8 +26,15 @@ import {
 	withTraceContextActor,
 } from './tracing-utils';
 import { createVerifyBuiltWorkflowTool } from './verify-built-workflow.tool';
+import {
+	renderHandoff,
+	type AvailableCredential,
+	type BuilderHandoffInput,
+	type HandoffRenderers,
+	type SubAgentHandoff,
+	type SubAgentOutcome,
+} from '../../agent/handoff';
 import { registerWithMastra } from '../../agent/register-with-mastra';
-import { buildSubAgentBriefing } from '../../agent/sub-agent-briefing';
 import { MAX_STEPS } from '../../constants/max-steps';
 import type { Logger } from '../../logger';
 import { createLlmStepTraceHooks } from '../../runtime/resumable-stream-executor';
@@ -44,7 +51,7 @@ import type { TriggerType, WorkflowBuildOutcome } from '../../workflow-loop';
 import type { BuilderWorkspace } from '../../workspace/builder-sandbox-factory';
 import { readFileViaSandbox } from '../../workspace/sandbox-fs';
 import { getWorkspaceRoot } from '../../workspace/sandbox-setup';
-import { buildCredentialMap, type CredentialMap } from '../workflows/resolve-credentials';
+import { buildCredentialSnapshot, type CredentialMap } from '../workflows/resolve-credentials';
 import { createIdentityEnforcedSubmitWorkflowTool } from '../workflows/submit-workflow-identity';
 import { type SubmitWorkflowAttempt } from '../workflows/submit-workflow.tool';
 
@@ -61,6 +68,79 @@ function triggerLabel(nodeType: string): string {
 	const short = nodeType.split('.').pop() ?? nodeType;
 	return short.replace(/Trigger$/i, '').toLowerCase() || short.toLowerCase();
 }
+
+const UNTESTABLE_TRIGGER_LABELS = [...UNTESTABLE_TRIGGERS].map(triggerLabel).join(', ');
+
+const DETACHED_BUILDER_REQUIREMENTS = `## Detached Task Contract
+
+You are running as a detached background task. Do not stop after a successful submit — verify the workflow works.
+
+### Completion criteria
+
+Your job is done when ONE of these is true:
+- the workflow is verified (ran successfully)
+- the workflow uses only event triggers (${UNTESTABLE_TRIGGER_LABELS}) and cannot be runtime-tested — stop after a successful submit. Do NOT publish it; the orchestrator will handle setup and publishing.
+- you are blocked after one repair attempt per unique failure
+
+### Submit discipline
+
+**Every file edit MUST be followed by submit-workflow before you do anything else.**
+The system tracks file hashes. If you edit the code and then call \`executions(action="run")\` or finish without re-submitting, your work is discarded. The sequence is always: edit → submit → then verify/run.
+
+### Verification
+
+- If submit-workflow returned mocked credentials, call verify-built-workflow with the workItemId
+- Otherwise call \`executions(action="run")\` to test (skip for trigger-only workflows). For event-based triggers (Linear, GitHub, Slack, etc.), pass \`inputData\` with sample data matching the trigger's expected output shape — the system injects it as the trigger node's output.
+- If verification fails, call \`executions(action="debug")\`, fix the code, re-submit, and retry once
+- If the same failure signature repeats, stop and explain the block
+
+### Resource discovery
+
+Before writing code that uses external services, **resolve real resource IDs**:
+- Call \`nodes(action="explore-resources")\` for any parameter with searchListMethod (calendars, spreadsheets, channels, models, etc.)
+- Do NOT use "primary", "default", or any assumed identifier — look up the actual value
+- Call \`nodes(action="suggested")\` early if the workflow fits a known category (web_app, form_input, data_persistence, etc.) — the pattern hints prevent common mistakes
+- Check @builderHint annotations in node type definitions for critical configuration guidance
+
+### Publishing
+
+Do NOT call \`workflows(action="publish")\` for the main workflow. Publishing is the user's decision after testing. Your job ends at a successful submit. The only exception is sub-workflows in the compositional pattern — those must be published so the parent workflow can reference them.
+`;
+
+function renderBuilderTask(input: BuilderHandoffInput): string {
+	const lines: string[] = [input.goal];
+	if (input.sandboxMode) {
+		lines.push('', `[WORK ITEM ID: ${input.workItemId}]`);
+		if (input.workflowId) {
+			lines.push(
+				`[CONTEXT: Modifying existing workflow ${input.workflowId}. The current code is pre-loaded in ~/workspace/src/workflow.ts — read it first, then edit. Use workflowId "${input.workflowId}" when calling submit-workflow.]`,
+			);
+		}
+	} else if (input.workflowId) {
+		lines.push(
+			'',
+			`[CONTEXT: Modifying existing workflow ${input.workflowId}. Use workflowId "${input.workflowId}" when calling build-workflow.]`,
+		);
+	}
+	return lines.join('\n');
+}
+
+export const builderRenderers: HandoffRenderers<
+	Extract<SubAgentHandoff, { kind: 'build-workflow' }>
+> = {
+	buildTaskBlock: (h) => renderBuilderTask(h.input),
+	buildArtifacts: (h) => {
+		const creds = h.input.availableCredentials;
+		if (!creds || creds.length === 0) return undefined;
+		return {
+			availableCredentials: creds,
+			...(h.input.credentialsSnapshotAt
+				? { credentialsSnapshotAt: h.input.credentialsSnapshotAt }
+				: {}),
+		};
+	},
+	buildRequirements: (h) => (h.input.sandboxMode ? DETACHED_BUILDER_REQUIREMENTS : undefined),
+};
 
 /**
  * Clear the AI-builder temporary marker from the build's main workflow so the
@@ -113,8 +193,6 @@ export function recordSuccessfulWorkflowBuilds(
 	};
 }
 
-const UNTESTABLE_TRIGGER_LABELS = [...UNTESTABLE_TRIGGERS].map(triggerLabel).join(', ');
-
 function detectTriggerType(attempt: SubmitWorkflowAttempt | undefined): TriggerType {
 	if (!attempt?.triggerNodeTypes || attempt.triggerNodeTypes.length === 0) {
 		return 'manual_or_testable';
@@ -156,41 +234,31 @@ function buildOutcome(
 	};
 }
 
-const DETACHED_BUILDER_REQUIREMENTS = `## Detached Task Contract
-
-You are running as a detached background task. Do not stop after a successful submit — verify the workflow works.
-
-### Completion criteria
-
-Your job is done when ONE of these is true:
-- the workflow is verified (ran successfully)
-- the workflow uses only event triggers (${UNTESTABLE_TRIGGER_LABELS}) and cannot be runtime-tested — stop after a successful submit. Do NOT publish it; the orchestrator will handle setup and publishing.
-- you are blocked after one repair attempt per unique failure
-
-### Submit discipline
-
-**Every file edit MUST be followed by submit-workflow before you do anything else.**
-The system tracks file hashes. If you edit the code and then call \`executions(action="run")\` or finish without re-submitting, your work is discarded. The sequence is always: edit → submit → then verify/run.
-
-### Verification
-
-- If submit-workflow returned mocked credentials, call verify-built-workflow with the workItemId
-- Otherwise call \`executions(action="run")\` to test (skip for trigger-only workflows). For event-based triggers (Linear, GitHub, Slack, etc.), pass \`inputData\` with sample data matching the trigger's expected output shape — the system injects it as the trigger node's output.
-- If verification fails, call \`executions(action="debug")\`, fix the code, re-submit, and retry once
-- If the same failure signature repeats, stop and explain the block
-
-### Resource discovery
-
-Before writing code that uses external services, **resolve real resource IDs**:
-- Call \`nodes(action="explore-resources")\` for any parameter with searchListMethod (calendars, spreadsheets, channels, models, etc.)
-- Do NOT use "primary", "default", or any assumed identifier — look up the actual value
-- Call \`nodes(action="suggested")\` early if the workflow fits a known category (web_app, form_input, data_persistence, etc.) — the pattern hints prevent common mistakes
-- Check @builderHint annotations in node type definitions for critical configuration guidance
-
-### Publishing
-
-Do NOT call \`workflows(action="publish")\` for the main workflow. Publishing is the user's decision after testing. Your job ends at a successful submit. The only exception is sub-workflows in the compositional pattern — those must be published so the parent workflow can reference them.
-`;
+/**
+ * Wrap a `WorkflowBuildOutcome` in the `SubAgentOutcome` envelope that
+ * `BackgroundTaskResult` and `PlannedTaskRecord` expect. Builder observation
+ * fields (tool counts) are zero — the builder does not accumulate a
+ * WorkSummary today.
+ */
+function buildBuilderOutcome(
+	workItemId: string,
+	taskId: string,
+	attempt: SubmitWorkflowAttempt | undefined,
+	finalText: string,
+	startTime: number,
+): SubAgentOutcome {
+	const payload = buildOutcome(workItemId, taskId, attempt, finalText);
+	return {
+		taskKey: taskId,
+		kind: 'build-workflow',
+		status: payload.submitted ? 'completed' : 'failed',
+		resultText: finalText,
+		durationMs: Date.now() - startTime,
+		toolCallCount: 0,
+		toolErrorCount: 0,
+		payload,
+	};
+}
 
 function hashContent(content: string | null): string {
 	return createHash('sha256')
@@ -211,6 +279,7 @@ export function resultFromPostStreamError(input: {
 	mainWorkflowPath: string;
 	workItemId: string;
 	taskId: string;
+	startTime: number;
 }): BackgroundTaskResult | undefined {
 	let attempt: SubmitWorkflowAttempt | undefined;
 	for (let i = input.submitAttempts.length - 1; i >= 0; i--) {
@@ -226,7 +295,7 @@ export function resultFromPostStreamError(input: {
 	const text = `Workflow ${attempt.workflowId} submitted successfully. A later step failed: ${errorText}`;
 	return {
 		text,
-		outcome: buildOutcome(input.workItemId, input.taskId, attempt, text),
+		outcome: buildBuilderOutcome(input.workItemId, input.taskId, attempt, text, input.startTime),
 	};
 }
 
@@ -264,10 +333,22 @@ export async function startBuildWorkflowAgentTask(
 	let builderTools: ToolsInput;
 	let prompt = BUILDER_AGENT_PROMPT;
 	let credMap: CredentialMap | undefined;
+	let availableCredentials: AvailableCredential[] | undefined;
+
+	// Capture a credentials snapshot once per dispatch so the builder doesn't
+	// have to call `credentials(action="list")`. Available in both sandbox and
+	// tool mode whenever `domainContext` is present. The handoff carries the
+	// full list (duplicates of the same type preserved); `credMap` is kept as
+	// a type-keyed lookup for submit-workflow's fallback resolution.
+	if (domainContext) {
+		const snapshot = await buildCredentialSnapshot(domainContext.credentialService);
+		credMap = snapshot.map;
+		availableCredentials = snapshot.list;
+	}
+	const credentialsSnapshotAt =
+		availableCredentials && availableCredentials.length > 0 ? new Date().toISOString() : undefined;
 
 	if (useSandbox) {
-		credMap = await buildCredentialMap(domainContext.credentialService);
-
 		const toolNames = [
 			'nodes',
 			'workflows',
@@ -335,30 +416,22 @@ export async function startBuildWorkflowAgentTask(
 
 	const { workflowId } = input;
 
-	// Build additional context based on sandbox mode and existing workflow
-	let additionalContext = '';
-	if (useSandbox && workflowId) {
-		additionalContext = `[CONTEXT: Modifying existing workflow ${workflowId}. The current code is pre-loaded in ~/workspace/src/workflow.ts — read it first, then edit. Use workflowId "${workflowId}" when calling submit-workflow.]\n\n[WORK ITEM ID: ${workItemId}]`;
-	} else if (useSandbox) {
-		additionalContext = `[WORK ITEM ID: ${workItemId}]`;
-	} else if (workflowId) {
-		additionalContext = `[CONTEXT: Modifying existing workflow ${workflowId}. Use workflowId "${workflowId}" when calling build-workflow.]`;
-	}
-
-	const briefing = await buildSubAgentBriefing({
-		task: input.task,
+	const builderInput: BuilderHandoffInput = {
+		goal: input.task,
+		workflowId,
+		workItemId,
+		sandboxMode: useSandbox,
 		conversationContext: input.conversationContext,
-		additionalContext: additionalContext || undefined,
-		requirements: useSandbox ? DETACHED_BUILDER_REQUIREMENTS : undefined,
-		iteration: context.iterationLog
-			? {
-					log: context.iterationLog,
-					threadId: context.threadId,
-					taskKey: `build:${workflowId ?? 'new'}`,
-				}
-			: undefined,
-		runningTasks: context.getRunningTaskSummaries?.(),
-	});
+		...(availableCredentials && availableCredentials.length > 0
+			? { availableCredentials, credentialsSnapshotAt }
+			: {}),
+	};
+	const handoff: Extract<SubAgentHandoff, { kind: 'build-workflow' }> = {
+		taskKey: `build:${workflowId ?? 'new'}`,
+		kind: 'build-workflow',
+		input: builderInput,
+	};
+	const briefing = await renderHandoff(handoff, context, builderRenderers);
 	const traceContext = await createDetachedSubAgentTracing(context, {
 		agentId: subAgentId,
 		role: 'workflow-builder',
@@ -383,6 +456,7 @@ export async function startBuildWorkflowAgentTask(
 		workItemId,
 		run: async (signal, drainCorrections, waitForCorrection): Promise<BackgroundTaskResult> =>
 			await withTraceContextActor(traceContext, async () => {
+				const startTime = Date.now();
 				let builderWs: BuilderWorkspace | undefined;
 				const submitAttempts = new Map<string, SubmitWorkflowAttempt>();
 				// Append-only history so a later failed submit for the main path
@@ -517,6 +591,7 @@ export async function startBuildWorkflowAgentTask(
 								mainWorkflowPath,
 								workItemId,
 								taskId,
+								startTime,
 							});
 							if (recovered) return recovered;
 							throw error;
@@ -530,7 +605,7 @@ export async function startBuildWorkflowAgentTask(
 							const text = 'Error: workflow builder finished without submitting /src/workflow.ts.';
 							return {
 								text,
-								outcome: buildOutcome(workItemId, taskId, undefined, text),
+								outcome: buildBuilderOutcome(workItemId, taskId, undefined, text, startTime),
 							};
 						}
 
@@ -540,7 +615,13 @@ export async function startBuildWorkflowAgentTask(
 							const text = `Error: workflow builder stopped after a failed submit-workflow for /src/workflow.ts. ${errorText}`;
 							return {
 								text,
-								outcome: buildOutcome(workItemId, taskId, mainWorkflowAttempt, text),
+								outcome: buildBuilderOutcome(
+									workItemId,
+									taskId,
+									mainWorkflowAttempt,
+									text,
+									startTime,
+								),
 							};
 						}
 
@@ -567,7 +648,13 @@ export async function startBuildWorkflowAgentTask(
 									);
 									return {
 										text: finalText,
-										outcome: buildOutcome(workItemId, taskId, refreshedAttempt, finalText),
+										outcome: buildBuilderOutcome(
+											workItemId,
+											taskId,
+											refreshedAttempt,
+											finalText,
+											startTime,
+										),
 									};
 								}
 
@@ -579,7 +666,13 @@ export async function startBuildWorkflowAgentTask(
 								const text = `Error: auto-re-submit of edited /src/workflow.ts failed. ${resubmitErrors}`;
 								return {
 									text,
-									outcome: buildOutcome(workItemId, taskId, refreshedAttempt ?? undefined, text),
+									outcome: buildBuilderOutcome(
+										workItemId,
+										taskId,
+										refreshedAttempt ?? undefined,
+										text,
+										startTime,
+									),
 								};
 							}
 						}
@@ -591,7 +684,13 @@ export async function startBuildWorkflowAgentTask(
 						);
 						return {
 							text: finalText,
-							outcome: buildOutcome(workItemId, taskId, mainWorkflowAttempt, finalText),
+							outcome: buildBuilderOutcome(
+								workItemId,
+								taskId,
+								mainWorkflowAttempt,
+								finalText,
+								startTime,
+							),
 						};
 					}
 

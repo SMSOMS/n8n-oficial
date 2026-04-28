@@ -44,10 +44,17 @@ function baseGraph(): PlannedTaskGraph {
 			{
 				id: 'task-1',
 				title: 'Build',
-				kind: 'build-workflow',
-				spec: 'spec',
 				deps: [],
 				status: 'running',
+				handoff: {
+					taskKey: 'task-1',
+					kind: 'build-workflow',
+					input: {
+						goal: 'Build a workflow',
+						workItemId: 'wi_task-1',
+						sandboxMode: true,
+					},
+				},
 			},
 		],
 	};
