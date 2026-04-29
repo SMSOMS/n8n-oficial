@@ -19,7 +19,7 @@ import {
 } from '@n8n/db';
 import { Container, Service } from '@n8n/di';
 import { In } from '@n8n/typeorm';
-import { OperationalError, UserError } from 'n8n-workflow';
+import { extractFromAIInputSchema, OperationalError, UserError } from 'n8n-workflow';
 import { v4 as uuid } from 'uuid';
 
 import { ActiveExecutions } from '@/active-executions';
@@ -36,6 +36,7 @@ import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
 import { AgentsCredentialProvider } from './adapters/agents-credential-provider';
 import { AgentExecutionService } from './agent-execution.service';
 import { AgentsToolsService } from './agents-tools.service';
+import { AGENT_THREAD_PREFIX } from './builder/builder-tool-names';
 import { Agent } from './entities/agent.entity';
 import { ExecutionRecorder } from './execution-recorder';
 import { ChatIntegrationRegistry } from './integrations/agent-chat-integration';
@@ -56,7 +57,7 @@ import { AgentPublishedVersionRepository } from './repositories/agent-published-
 import { AgentRepository } from './repositories/agent.repository';
 import { AgentSecureRuntime } from './runtime/agent-secure-runtime';
 import { buildToolRegistry, type ToolRegistry } from './tool-registry';
-import { AGENT_THREAD_PREFIX } from './builder/builder-tool-names';
+import { withoutStaticNodeToolDescription } from './tools/node-tool-config-utils';
 
 interface InjectRuntimeDependenciesParams {
 	agent: agents.Agent;
@@ -1061,7 +1062,17 @@ export class AgentsService {
 			return { valid: false, error: parsed.error.message };
 		}
 
-		const config = parsed.data;
+		let config = parsed.data;
+
+		try {
+			config = this.normalizeNodeToolConfigs(config);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			return {
+				valid: false,
+				error: `Invalid $fromAI expression in node tool config: ${message}`,
+			};
+		}
 
 		const nodeError = await this.validateNodeToolConfigs(config);
 		if (nodeError) {
@@ -1069,6 +1080,24 @@ export class AgentsService {
 		}
 
 		return { valid: true, config };
+	}
+
+	private normalizeNodeToolConfigs(config: AgentJsonConfig): AgentJsonConfig {
+		if (!config.tools) return config;
+
+		let changed = false;
+		const tools = config.tools.map((tool) => {
+			if (tool.type !== 'node') return tool;
+
+			const normalizedTool = withoutStaticNodeToolDescription(tool);
+			extractFromAIInputSchema(normalizedTool.node.nodeParameters ?? {});
+			if (normalizedTool === tool) return tool;
+
+			changed = true;
+			return normalizedTool;
+		});
+
+		return changed ? { ...config, tools } : config;
 	}
 
 	/**

@@ -1,12 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { INode, INodeTypeDescription } from 'n8n-workflow';
+import { extractFromAIInputSchema, type INode, type INodeTypeDescription } from 'n8n-workflow';
 
 import type { IWorkflowDb } from '@/Interface';
 import {
 	nodeTypeToNewToolRef,
 	toBaseNodeType,
 	toolRefToNode,
-	extractFromAIInputSchema,
 	updateToolRefFromNode,
 	updateWorkflowToolRef,
 	workflowToNewToolRef,

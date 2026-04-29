@@ -2,7 +2,7 @@ import type { BuiltTool } from '@n8n/agents';
 import { Tool, isZodSchema } from '@n8n/agents';
 import type { JSONSchema7, JSONSchema7Definition } from 'json-schema';
 import type { IDataObject, INodeParameters } from 'n8n-workflow';
-import { nodeNameToToolName } from 'n8n-workflow';
+import { extractFromAIInputSchema, isToolType, nodeNameToToolName } from 'n8n-workflow';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
 import type { EphemeralNodeExecutor } from '@/node-execution';
@@ -10,6 +10,7 @@ import { NodeTypes } from '@/node-types';
 import { Container } from '@n8n/di';
 
 import type { AgentJsonToolConfig } from '../json-config/agent-json-config';
+import { withDynamicNodeToolDescription } from './node-tool-config-utils';
 
 export interface NodeToolFactoryContext {
 	executor: EphemeralNodeExecutor;
@@ -49,6 +50,18 @@ function mergeAllOfObjects(members: JSONSchema7[]): JSONSchema7 {
 		properties,
 		...(required.length > 0 && { required: Array.from(new Set(required)) }),
 	};
+}
+
+function resolveToolNodeType(nodeType: string, nodeTypeVersion: number): string {
+	if (isToolType(nodeType)) return nodeType;
+
+	const toolNodeType = `${nodeType}Tool`;
+	try {
+		Container.get(NodeTypes).getByNameAndVersion(toolNodeType, nodeTypeVersion);
+		return toolNodeType;
+	} catch {
+		return nodeType;
+	}
 }
 
 /**
@@ -103,13 +116,9 @@ export function normalizeToObjectSchema(schema: JSONSchema7): JSONSchema7 {
  *     configured schema, ToolWorkflow v1/v2, McpClientTool) carries a Zod
  *     `.schema` with multi-field requirements.
  *
- * If an existing `AgentJsonToolRef` persisted an empty `inputSchema` (the
- * default before this shape was known), we need to derive one that matches
- * what the runtime tool's `.invoke(args)` will zod-parse against — otherwise
- * the LLM is told one shape and the tool validates a different one.
- *
  * Strategy:
- *   1. If the config carries a non-empty schema, trust it.
+ *   1. If nodeParameters contain `$fromAI(...)`, derive the schema from those
+ *      placeholders so the tool schema cannot drift from runtime params.
  *   2. Otherwise, ask the executor to instantiate the LangChain tool and
  *      report its `.schema`. If it's a Zod schema, convert to JSON Schema.
  *   3. Fall back to the `{ input: string }` shape for plain `Tool` nodes.
@@ -118,27 +127,29 @@ async function resolveInputSchema(
 	toolSchema: Extract<AgentJsonToolConfig, { type: 'node' }>,
 	ctx: NodeToolFactoryContext,
 ): Promise<JSONSchema7> {
-	const configured = toolSchema.inputSchema as JSONSchema7 | undefined;
-	const properties = (configured?.properties ?? {}) as Record<string, unknown>;
-	const hasProps = Object.keys(properties).length > 0;
-	if (hasProps) return configured as JSONSchema7;
+	const fromAISchema = extractFromAIInputSchema(toolSchema.node.nodeParameters ?? {});
+	if (fromAISchema) return fromAISchema as JSONSchema7;
 
 	let nodeType;
+	const nodeTypeName = resolveToolNodeType(
+		toolSchema.node.nodeType,
+		toolSchema.node.nodeTypeVersion,
+	);
 	try {
 		nodeType = Container.get(NodeTypes).getByNameAndVersion(
-			toolSchema.node.nodeType,
+			nodeTypeName,
 			toolSchema.node.nodeTypeVersion,
 		);
 	} catch {
 		// If the node type can't be resolved here, fall through — the executor
 		// will surface a clearer error at invocation time.
-		return configured ?? { type: 'object', properties: {} };
+		return { type: 'object', properties: {} };
 	}
 
 	if (typeof nodeType.supplyData === 'function') {
 		const introspected = await ctx.executor.introspectSupplyDataToolSchema({
 			projectId: ctx.projectId,
-			nodeType: toolSchema.node.nodeType,
+			nodeType: nodeTypeName,
 			nodeTypeVersion: toolSchema.node.nodeTypeVersion,
 			nodeParameters: toolSchema.node.nodeParameters as INodeParameters,
 			credentials: toExecutorCredentials(toolSchema.node.credentials) ?? null,
@@ -163,7 +174,7 @@ async function resolveInputSchema(
 		};
 	}
 
-	return configured ?? { type: 'object', properties: {} };
+	return { type: 'object', properties: {} };
 }
 
 /**
@@ -174,21 +185,26 @@ export async function resolveNodeTool(
 	toolSchema: Extract<AgentJsonToolConfig, { type: 'node' }>,
 	ctx: NodeToolFactoryContext,
 ): Promise<BuiltTool> {
+	const normalizedToolSchema = withDynamicNodeToolDescription(toolSchema);
 	// Anthropic + OpenAI accept only `[a-zA-Z0-9_-]` (len ≤ 64/128) for tool
 	// identifiers. The persisted `name` is a human-readable label (e.g. "Google
 	// Drive") so we normalize it here — same helper the LangChain canvas path
 	// uses (see `create-node-as-tool.ts:101`).
-	const sanitizedName = nodeNameToToolName(toolSchema.name);
+	const sanitizedName = nodeNameToToolName(normalizedToolSchema.name);
+	const nodeType = resolveToolNodeType(
+		normalizedToolSchema.node.nodeType,
+		normalizedToolSchema.node.nodeTypeVersion,
+	);
 
 	const built = new Tool(sanitizedName)
-		.description(toolSchema.description ?? `Execute the ${toolSchema.node.nodeType} node`)
-		.input(await resolveInputSchema(toolSchema, ctx))
+		.description(normalizedToolSchema.description ?? `Execute the ${nodeType} node`)
+		.input(await resolveInputSchema(normalizedToolSchema, ctx))
 		.handler(async (input: Record<string, unknown>) => {
 			return await ctx.executor.executeInline({
-				nodeType: toolSchema.node.nodeType,
-				nodeTypeVersion: toolSchema.node.nodeTypeVersion,
-				nodeParameters: toolSchema.node.nodeParameters as INodeParameters,
-				credentialDetails: toExecutorCredentials(toolSchema.node.credentials),
+				nodeType,
+				nodeTypeVersion: normalizedToolSchema.node.nodeTypeVersion,
+				nodeParameters: normalizedToolSchema.node.nodeParameters as INodeParameters,
+				credentialDetails: toExecutorCredentials(normalizedToolSchema.node.credentials),
 				inputData: [{ json: input as IDataObject }],
 				projectId: ctx.projectId,
 			});

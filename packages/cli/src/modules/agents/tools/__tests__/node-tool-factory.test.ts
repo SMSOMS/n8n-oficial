@@ -1,6 +1,8 @@
+import { Container } from '@n8n/di';
 import type { JSONSchema7 } from 'json-schema';
 
 import type { EphemeralNodeExecutor } from '@/node-execution';
+import { NodeTypes } from '@/node-types';
 
 import { normalizeToObjectSchema, resolveNodeTool } from '../node-tool-factory';
 
@@ -24,8 +26,11 @@ const baseToolSchema = {
 		nodeTypeVersion: 1,
 		nodeParameters: {},
 	},
-	inputSchema: { type: 'object' as const, properties: {} },
 };
+
+afterEach(() => {
+	Container.reset();
+});
 
 describe('resolveNodeTool → tool name sanitization', () => {
 	it('replaces whitespace with underscores so Anthropic accepts the identifier', async () => {
@@ -44,6 +49,88 @@ describe('resolveNodeTool → tool name sanitization', () => {
 		const tool = await resolveNodeTool({ ...baseToolSchema, name: 'Foo / Bar:  (v2)' }, mockCtx);
 		// `nodeNameToToolName` collapses any run of disallowed characters into a single `_`.
 		expect(tool.name).toBe('Foo_Bar_v2_');
+	});
+
+	it('executes the mirrored tool node when config stores the base node type', async () => {
+		const executeInline = jest.fn().mockResolvedValue({ status: 'success', data: [] });
+		const getByNameAndVersion = jest.fn().mockReturnValue({
+			description: { description: 'HTTP Request Tool' },
+		});
+		Container.set(NodeTypes, { getByNameAndVersion } as unknown as NodeTypes);
+
+		const tool = await resolveNodeTool(
+			{
+				...baseToolSchema,
+				node: {
+					nodeType: 'n8n-nodes-base.httpRequest',
+					nodeTypeVersion: 4,
+					nodeParameters: {},
+				},
+			},
+			{
+				executor: { executeInline } as unknown as EphemeralNodeExecutor,
+				projectId: 'p1',
+			},
+		);
+
+		await tool.handler!({ url: 'https://example.com' }, {} as never);
+
+		expect(getByNameAndVersion).toHaveBeenCalledWith('n8n-nodes-base.httpRequestTool', 4);
+		expect(executeInline).toHaveBeenCalledWith(
+			expect.objectContaining({ nodeType: 'n8n-nodes-base.httpRequestTool' }),
+		);
+	});
+
+	it('derives inputSchema from $fromAI node parameters', async () => {
+		const tool = await resolveNodeTool(
+			{
+				...baseToolSchema,
+				node: {
+					...baseToolSchema.node,
+					nodeParameters: {
+						url: "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('url', 'The URL to request', 'string') }}",
+					},
+				},
+			},
+			mockCtx,
+		);
+
+		expect(tool.inputSchema).toEqual({
+			type: 'object',
+			properties: {
+				url: { type: 'string', description: 'The URL to request' },
+			},
+			required: ['url'],
+		});
+	});
+
+	it('injects toolDescription from the top-level node tool description at execution time', async () => {
+		const executeInline = jest.fn().mockResolvedValue({ status: 'success', data: [] });
+		const tool = await resolveNodeTool(
+			{
+				...baseToolSchema,
+				description: 'Make an HTTP request to any URL',
+				node: {
+					...baseToolSchema.node,
+					nodeParameters: { method: 'GET', toolDescription: 'Stale generated description' },
+				},
+			},
+			{
+				executor: { executeInline } as unknown as EphemeralNodeExecutor,
+				projectId: 'p1',
+			},
+		);
+
+		await tool.handler!({ url: 'https://example.com' }, {} as never);
+
+		expect(executeInline).toHaveBeenCalledWith(
+			expect.objectContaining({
+				nodeParameters: {
+					method: 'GET',
+					toolDescription: 'Make an HTTP request to any URL',
+				},
+			}),
+		);
 	});
 });
 
