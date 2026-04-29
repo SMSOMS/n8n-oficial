@@ -96,6 +96,8 @@ describe('SettingsMCPView', () => {
 				mcpManagedByEnv: false,
 			},
 		};
+
+		mcpStore.getAllOAuthClients.mockResolvedValue([]);
 	});
 
 	afterEach(() => {
