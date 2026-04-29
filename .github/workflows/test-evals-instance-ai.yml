@@ -91,7 +91,7 @@ jobs:
         run: >-
           pnpm eval:instance-ai
           --base-url http://localhost:5678
-          --concurrency 4
+          --concurrency 16
           --verbose
           --iterations 3
           ${{ inputs.filter && format('--filter "{0}"', inputs.filter) || '' }}
@@ -128,6 +128,13 @@ jobs:
             ([.testCases[] as $tc | $tc.scenarios[] | select(.passHatK < 1) | "**\($tc.name) / \(.name)** — \(.passCount)/\(.totalRuns) passed" + "\n" + ([.runs[] | select(.passed == false) | "> Run\(if .failureCategory then " [\(.failureCategory)]" else "" end): \(.reasoning | .[0:200])"] | join("\n"))] | join("\n\n")) +
             "\n</details>"
           ' "$RESULTS_FILE" > /tmp/eval-comment.md
+
+          # Append the comparison block from the sibling .md file when present.
+          COMPARISON_FILE="$(dirname "$RESULTS_FILE")/eval-comparison.md"
+          if [ -f "$COMPARISON_FILE" ]; then
+            printf '\n\n' >> /tmp/eval-comment.md
+            cat "$COMPARISON_FILE" >> /tmp/eval-comment.md
+          fi
 
           # Find and update existing eval comment, or create new one
           COMMENT_ID=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
