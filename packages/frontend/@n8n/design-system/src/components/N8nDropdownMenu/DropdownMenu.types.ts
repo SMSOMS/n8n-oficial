@@ -1,6 +1,6 @@
 import type { InjectionKey, Ref } from 'vue';
 
-import type { IconOrEmoji } from '../../../components/N8nIconPicker/types';
+import type { IconOrEmoji } from '../N8nIconPicker/types';
 
 /** Injection key for passing portalTarget to nested DropdownMenuItem sub-menus */
 export const DropdownMenuPortalTargetKey: InjectionKey<Ref<string | HTMLElement | undefined>> =
@@ -101,7 +101,7 @@ export interface DropdownMenuProps<T = string, D = never> {
 	emptyText?: string;
 }
 
-export interface DropdownMenuEmits<T = string> {
+export interface DropdownMenuEmits<T = string, D = never> {
 	/** Emitted when dropdown open state changes */
 	(e: 'update:modelValue', open: boolean): void;
 	/** Emitted when a menu item is selected */
@@ -110,6 +110,8 @@ export interface DropdownMenuEmits<T = string> {
 	(e: 'search', searchTerm: string, itemId?: T): void;
 	/** Emitted when a sub-menu opens or closes */
 	(e: 'submenu:toggle', itemId: T, open: boolean): void;
+	/** Emitted on mouseup event for an item (for wrapper compatibility) */
+	(e: 'item-mouseup', item: DropdownMenuItemProps<T, D>): void;
 }
 
 type SlotUiProps = { class: string };
